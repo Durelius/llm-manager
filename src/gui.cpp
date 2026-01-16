@@ -1,8 +1,8 @@
 #include "gui.h"
-#include "gdk/gdk.h"
 #include "gdkmm/rgba.h"
-#include "gtk/gtk.h"
 #include "llm_server.h"
+#include "reasoning_model.h"
+#include "refine_model.h"
 #include <chrono>
 #include <cstdlib>
 #include <curl/curl.h>
@@ -10,7 +10,6 @@
 #include <gtkmm/scrolledwindow.h>
 #include <iostream>
 #include <json/json.h>
-#include <sstream>
 #include <thread>
 struct Segment {
   bool is_code;
@@ -39,12 +38,12 @@ ChatGUI::ChatGUI() {
   set_default_size(600, 400);
 
   // Start Prompt Refiner (smaller model) on port 8091
-  auto lightLLM = LLM_Server(
-      "/home/durelius/models/smollm2-1.7b-instruct-q4_k_m.gguf", 8091, 3);
-
-  auto heavyLLM =
-      LLM_Server("/home/durelius/models/qwen3-14b-q4_k_m.gguf", 8092, 10);
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  refine_model = RefineModel::Make(
+      "/home/durelius/models/smollm2-1.7b-instruct-q4_k_m.gguf", 8091, 3,
+      "/home/durelius/code/llama.cpp/build/bin/llama-server");
+  reasoning_model = ReasoningModel::Make(
+      "/home/durelius/models/qwen3-14b-q4_k_m.gguf", 8092, 10,
+      "/home/durelius/code/llama.cpp/build/bin/llama-server");
 
   add(m_vbox);
   auto scrolled_window = Gtk::make_managed<Gtk::ScrolledWindow>();
@@ -81,141 +80,6 @@ ChatGUI::ChatGUI() {
       sigc::mem_fun(*this, &ChatGUI::on_send_clicked));
 
   show_all_children();
-}
-
-static size_t write_callback(void *contents, size_t size, size_t nmemb,
-                             void *userp) {
-  ((std::string *)userp)->append((char *)contents, size * nmemb);
-  return size * nmemb;
-}
-std::string ChatGUI::refine_query_model(const std::string &prompt, int port) {
-  CURL *curl = curl_easy_init();
-  std::string readBuffer;
-
-  if (curl) {
-    std::string url =
-        "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions";
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-
-    Json::Value root;
-    root["model"] = "local";
-    root["max_tokens"] = 32;
-    root["temperature"] = 0.0;
-    Json::Value messages(Json::arrayValue);
-
-    Json::Value sys;
-    sys["role"] = "system";
-    sys["content"] =
-        "You are a smart LLM prompt rewriter. Convert the user's short input "
-        "into a single, clear question suitable for a local LLM. Do not "
-        "answer the question. Output exactly one line, plain text only, no "
-        "explanations or extra formatting.";
-    messages.append(sys);
-
-    Json::Value usr;
-    usr["role"] = "user";
-    usr["content"] = prompt;
-    messages.append(usr);
-
-    root["messages"] = messages;
-
-    Json::StreamWriterBuilder writer;
-    std::string json_data = Json::writeString(writer, root);
-
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_data.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-
-    CURLcode res = curl_easy_perform(curl);
-    if (res != CURLE_OK)
-      std::cerr << "CURL error: " << curl_easy_strerror(res) << "\n";
-
-    curl_easy_cleanup(curl);
-  }
-
-  Json::CharReaderBuilder reader;
-  Json::Value json_root;
-  std::string errs;
-  std::istringstream s(readBuffer);
-
-  if (!Json::parseFromStream(reader, s, &json_root, &errs)) {
-    std::cerr << "error parsing json: " << errs << std::endl;
-    return "Error parsing JSON: " + errs;
-  }
-
-  std::cout << "small model json: " << json_root << std::endl;
-  return json_root["choices"][0]["message"]["content"].asString();
-}
-std::string ChatGUI::query_model(const std::string &prompt, int port) {
-  CURL *curl = curl_easy_init();
-  std::string readBuffer;
-
-  if (curl) {
-    std::string url =
-        "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions";
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-
-    Json::Value root;
-    root["model"] = "local";
-    root["max_tokens"] = 4096;
-    root["temperature"] = 0.0;
-    Json::Value messages(Json::arrayValue);
-
-    Json::Value sys;
-    sys["role"] = "system";
-    // sys["content"] = "You are a helpful assistant.\n"
-    //                  "Use ONLY the following supported formatting tags:\n"
-    //                  "<b>, <i>, <u>, <s>, <tt>, <big>, <small>, <span "
-    //                  "foreground='color'>, ```.\n";
-    sys["content"] =
-        "OUTPUT CONSTRAINTS (MANDATORY):\n"
-        "- Output valid Pango markup ONLY.\n"
-        "- Allowed tags: <b>, <i>, <u>, <s>, <tt>, <big>, <small>, "
-        "<span foreground='color'>, ```.\n"
-        "- Use plain text outside of allowed tags.\n"
-        "- Code blocks MUST be enclosed in triple backticks only.\n"
-        "- DO NOT use Markdown.\n"
-        "- DO NOT use **, __, ###\n"
-        "- DO NOT use regular HTML.\n"
-        "- No explanations about formatting.\n"
-        "- Violating these rules is an error.\n\n"
-        "Answer the user query now.";
-    messages.append(sys);
-
-    Json::Value usr;
-    usr["role"] = "user";
-    usr["content"] = prompt;
-    messages.append(usr);
-
-    root["messages"] = messages;
-
-    Json::StreamWriterBuilder writer;
-    std::string json_data = Json::writeString(writer, root);
-
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_data.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-
-    CURLcode res = curl_easy_perform(curl);
-    if (res != CURLE_OK)
-      std::cerr << "CURL error: " << curl_easy_strerror(res) << "\n";
-
-    curl_easy_cleanup(curl);
-  }
-
-  Json::CharReaderBuilder reader;
-  Json::Value json_root;
-  std::string errs;
-  std::istringstream s(readBuffer);
-
-  if (!Json::parseFromStream(reader, s, &json_root, &errs)) {
-    std::cerr << "error parsing json: " << errs << std::endl;
-    return "Error parsing JSON: " + errs;
-  }
-  std::cout << "big model json: " << json_root << std::endl;
-  return json_root["choices"][0]["message"]["content"].asString();
 }
 
 void ChatGUI::on_send_clicked() {

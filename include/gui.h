@@ -1,9 +1,10 @@
 #ifndef GUI_H
 #define GUI_H
 
+#include "reasoning_model.h"
+#include "refine_model.h"
 #include <gtkmm.h>
 #include <string>
-
 class ChatGUI : public Gtk::Window {
 public:
   ChatGUI();
@@ -18,6 +19,8 @@ private:
   void on_send_clicked();
   std::string refine_query_model(const std::string &prompt, int port);
   std::string query_model(const std::string &prompt, int port);
+  RefineModelPtr refine_model;
+  ReasoningModelPtr reasoning_model;
 };
 
 #endif
